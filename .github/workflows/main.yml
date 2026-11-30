@@ -4,7 +4,7 @@ on:
   workflow_dispatch:
   push:
     branches:
-      - dev
+      - feat/deepseek-latency-logging
 
 jobs:
   build:
@@ -15,7 +15,7 @@ jobs:
         uses: actions/checkout@v4
         with:
           repository: linzhennan/Easydict
-          ref: dev
+          ref: feat/deepseek-latency-logging
           path: Easydict
 
       - name: Select Xcode
