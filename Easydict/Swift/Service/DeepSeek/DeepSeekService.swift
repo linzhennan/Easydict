@@ -92,8 +92,19 @@ class DeepSeekService: OpenAIService {
             }
 
             if let currentTask, !currentTask.isCancelled {
+                // A previous request is still running; its timings would otherwise be mixed
+                // with the new one in the log.
+                logInfo("[DeepSeek] replacing in-flight request before starting a new one")
                 currentTask.cancel()
             }
+
+            let logger = DeepSeekStreamLogger(model: model, endpoint: url)
+            logInfo(
+                "[DeepSeek] query received | textCharacters=\(text.count), "
+                    + "from=\(from.rawValue), to=\(to.rawValue), "
+                    + "model=\(model), reasoning=\(configuredReasoningEffort.rawValue), "
+                    + "customPrompt=\(enableCustomPrompt), apiKeyPresent=\(!apiKey.isEmpty)"
+            )
 
             let task = Task {
                 do {
@@ -105,19 +116,27 @@ class DeepSeekService: OpenAIService {
                         queryType: queryType,
                         enableSystemPrompt: true
                     )
+                    let messages = chatMessageDicts(chatQueryParam)
                     let request = try makeChatRequest(
                         url: url,
-                        messages: chatMessageDicts(chatQueryParam)
+                        messages: messages,
+                        logger: logger,
+                        queryType: queryType
                     )
 
                     let (asyncBytes, response) = try await URLSession.shared.bytes(for: request)
-                    try validateHTTPResponse(response)
-                    try await processStreamBytes(asyncBytes, continuation: continuation)
+                    logger.logResponse(response)
+                    try await validateResponse(response, bytes: asyncBytes, logger: logger)
+                    try await processStreamBytes(
+                        asyncBytes, logger: logger, continuation: continuation
+                    )
+                    logger.logCompletion()
                     continuation.finish()
                 } catch is CancellationError {
-                    logInfo("DeepSeek task was cancelled.")
+                    logger.logCancellation()
                     continuation.finish(throwing: CancellationError())
                 } catch {
+                    logger.logFailure(error)
                     continuation.finish(throwing: error)
                 }
             }
@@ -133,7 +152,17 @@ class DeepSeekService: OpenAIService {
 
     private var currentTask: Task<(), Never>?
 
-    private func makeChatRequest(url: URL, messages: [ChatMessage]) throws -> URLRequest {
+    /// Upper bound for the error body written to the log.
+    private static let maximumErrorBodySize = 4 * 1024
+
+    private func makeChatRequest(
+        url: URL,
+        messages: [ChatMessage],
+        logger: DeepSeekStreamLogger,
+        queryType: EZQueryTextType
+    ) throws
+        -> URLRequest {
+        let buildStartTime = CFAbsoluteTimeGetCurrent()
         let effort = configuredReasoningEffort
         let requestBody = DeepSeekChatRequest(
             messages: messages.map(DeepSeekChatMessage.init),
@@ -150,28 +179,72 @@ class DeepSeekService: OpenAIService {
         request.setValue("application/json", forHTTPHeaderField: "Content-Type")
         request.setValue("Bearer \(apiKey)", forHTTPHeaderField: "Authorization")
         request.httpBody = try JSONEncoder().encode(requestBody)
+
+        logger.logLocalCost(CFAbsoluteTimeGetCurrent() - buildStartTime, label: "request build")
+        logger.logRequestBuilt(
+            model: model,
+            thinkingType: effort.isEnabled ? "enabled" : "disabled",
+            reasoningEffort: effort.requestValue,
+            queryType: queryType,
+            messages: messages.map { ($0.role.rawValue, $0.content.count) },
+            bodyBytes: request.httpBody?.count ?? 0,
+            timeout: AppConstants.llmRequestTimeoutInterval
+        )
         return request
     }
 
-    private func validateHTTPResponse(_ response: URLResponse) throws {
+    /// Reads and logs a bounded slice of the error body, then throws.
+    ///
+    /// A rate-limited or misconfigured request returns 4xx/5xx with a JSON body that
+    /// names the reason (quota exceeded, too many concurrent requests, invalid
+    /// parameter). Without it the only symptom visible anywhere is a slow or stuck
+    /// query, so the body is worth the extra read.
+    private func validateResponse(
+        _ response: URLResponse,
+        bytes: URLSession.AsyncBytes,
+        logger: DeepSeekStreamLogger
+    ) async throws {
         guard let httpResponse = response as? HTTPURLResponse else {
             throw QueryError(type: .api, message: "Invalid DeepSeek response")
         }
 
         guard (200 ... 299).contains(httpResponse.statusCode) else {
-            throw QueryError(type: .api, message: "HTTP \(httpResponse.statusCode)")
+            var body = Data()
+            for try await byte in bytes {
+                guard body.count < Self.maximumErrorBodySize else { break }
+                body.append(byte)
+            }
+            let bodyText = String(decoding: body, as: UTF8.self)
+            logger.logHTTPError(
+                status: httpResponse.statusCode,
+                body: bodyText,
+                isTruncated: body.count >= Self.maximumErrorBodySize
+            )
+            throw QueryError(
+                type: .api,
+                message: "HTTP \(httpResponse.statusCode)",
+                errorDataMessage: bodyText
+            )
         }
     }
 
     private func processStreamBytes(
         _ asyncBytes: URLSession.AsyncBytes,
+        logger: DeepSeekStreamLogger,
         continuation: AsyncThrowingStream<String, Error>.Continuation
     ) async throws {
         var dataBuffer = Data()
         var textBuffer = ""
+        var didLogFirstByte = false
 
         for try await byte in asyncBytes {
             try Task.checkCancellation()
+
+            if !didLogFirstByte {
+                didLogFirstByte = true
+                logger.logFirstByte()
+            }
+
             dataBuffer.append(byte)
 
             guard byte == 0x0A else {
@@ -181,18 +254,24 @@ class DeepSeekService: OpenAIService {
             if let text = String(data: dataBuffer, encoding: .utf8) {
                 textBuffer.append(text)
                 dataBuffer.removeAll()
-                processCompleteEvents(from: &textBuffer, continuation: continuation)
+                processCompleteEvents(
+                    from: &textBuffer, logger: logger, continuation: continuation
+                )
+            } else {
+                logError("[DeepSeek] failed to decode a stream line as UTF-8, \(dataBuffer.count) bytes")
+                dataBuffer.removeAll()
             }
         }
 
         if !dataBuffer.isEmpty, let text = String(data: dataBuffer, encoding: .utf8) {
             textBuffer.append(text)
         }
-        processCompleteEvents(from: &textBuffer, continuation: continuation)
+        processCompleteEvents(from: &textBuffer, logger: logger, continuation: continuation)
     }
 
     private func processCompleteEvents(
         from textBuffer: inout String,
+        logger: DeepSeekStreamLogger,
         continuation: AsyncThrowingStream<String, Error>.Continuation
     ) {
         textBuffer = textBuffer.replacingOccurrences(of: "\r\n", with: "\n")
@@ -203,34 +282,71 @@ class DeepSeekService: OpenAIService {
         textBuffer = String(parts.last ?? "")
 
         for event in parts.dropLast() where !event.isEmpty {
-            guard let content = parseSSEEvent(String(event)) else { continue }
-            continuation.yield(content)
+            switch parseSSEEvent(String(event)) {
+            case let .content(content):
+                logger.logEvent(.content(characters: content.count))
+                continuation.yield(content)
+            case let .other(event):
+                logger.logEvent(event)
+            }
         }
     }
 
-    private func parseSSEEvent(_ event: String) -> String? {
+    /// Parsing result of one SSE event. Hidden reasoning deltas and empty events are
+    /// reported to the logger instead of being silently dropped, so the log can show
+    /// whether the provider spent the time on reasoning or on pacing.
+    private enum ParsedSSEEvent {
+        case content(String)
+        case other(DeepSeekStreamLogger.Event)
+    }
+
+    private func parseSSEEvent(_ event: String) -> ParsedSSEEvent {
         let dataPrefix = "data:"
         let doneFlag = "[DONE]"
         var dataString = ""
 
         for line in event.split(separator: "\n") where line.starts(with: dataPrefix) {
             let payload = line.dropFirst(dataPrefix.count).trimmingCharacters(in: .whitespaces)
-            guard payload != doneFlag else { return nil }
+            if payload == doneFlag {
+                return .other(.done)
+            }
             dataString += payload
         }
 
         guard !dataString.isEmpty,
               let data = dataString.data(using: .utf8)
         else {
-            return nil
+            // Events without a `data:` line carry only SSE metadata (`: comment`,
+            // `event: ping`, `id:`, `retry:`), so they are keep-alives rather than
+            // decode failures.
+            return .other(.keepAlive)
         }
 
         guard let chunk = try? JSONDecoder().decode(DeepSeekStreamChunk.self, from: data) else {
             logError("Failed to decode DeepSeek SSE data: \(dataString)")
-            return nil
+            return .other(.undecodable(payload: dataString))
         }
 
-        return chunk.choices.first?.delta.content
+        if let reasoning = chunk.choices.first?.delta.reasoningContent, !reasoning.isEmpty {
+            return .other(.reasoning(characters: reasoning.count))
+        }
+
+        // DeepSeek sends the finish reason in its own trailing chunk with an empty
+        // delta, so a non-empty content delta is always handled first.
+        if let content = chunk.choices.first?.delta.content, !content.isEmpty {
+            return .content(content)
+        }
+
+        if let finishReason = chunk.choices.first?.finishReason {
+            let usage = chunk.usage.map {
+                "promptTokens=\($0.promptTokens), completionTokens=\($0.completionTokens), "
+                    + "totalTokens=\($0.totalTokens), "
+                    + "reasoningTokens=\($0.completionTokensDetails?.reasoningTokens ?? 0)"
+            }
+            return .other(.finish(reason: finishReason, usage: usage))
+        }
+
+        return .other(.keepAlive)
     }
 }
 
@@ -298,15 +414,48 @@ private struct DeepSeekThinking: Encodable {
 // MARK: - DeepSeekStreamChunk
 
 /// Streaming chat-completions chunk returned by DeepSeek. Only the assistant
-/// content delta is needed for Easydict's text output pipeline.
+/// content delta is used for Easydict's text output, but reasoning deltas,
+/// the finish reason and usage are decoded so diagnostic logs can attribute
+/// latency to hidden reasoning instead of visible output.
 private struct DeepSeekStreamChunk: Decodable {
     struct Choice: Decodable {
         let delta: Delta
+        let finishReason: String?
+
+        private enum CodingKeys: String, CodingKey {
+            case delta
+            case finishReason = "finish_reason"
+        }
     }
 
     struct Delta: Decodable {
         let content: String?
+        let reasoningContent: String?
+
+        private enum CodingKeys: String, CodingKey {
+            case content
+            case reasoningContent = "reasoning_content"
+        }
+    }
+
+    struct Usage: Decodable {
+        struct CompletionTokensDetails: Decodable {
+            let reasoningTokens: Int?
+        }
+
+        let promptTokens: Int
+        let completionTokens: Int
+        let totalTokens: Int
+        let completionTokensDetails: CompletionTokensDetails?
+
+        private enum CodingKeys: String, CodingKey {
+            case promptTokens = "prompt_tokens"
+            case completionTokens = "completion_tokens"
+            case totalTokens = "total_tokens"
+            case completionTokensDetails = "completion_tokens_details"
+        }
     }
 
     let choices: [Choice]
+    let usage: Usage?
 }
